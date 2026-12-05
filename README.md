@@ -61,6 +61,27 @@
           * *Dân Trí:* `https://dantri.com.vn/trangchu.rss`
 5.  Bấm **Submit**.
 
+## 🗞️ Mỗi ngày chỉ có tin mới
+
+  * Mỗi ngày tạo **một** bản tin, ở lần cập nhật thành công đầu tiên sau giờ im lặng. Tin đăng sau đó được để dành cho hôm sau.
+  * Tin đã hiển thị ở ngày trước (trùng link hoặc tiêu đề) và tin đăng quá 48 giờ bị bỏ qua. Không đủ tin mới thì số tin ít hơn; sensor thừa hiện "Trống".
+  * Thay đổi nguồn tin/từ khóa sau khi bản tin hôm nay đã chốt sẽ có hiệu lực từ hôm sau.
+
+  * AI tóm tắt từ nội dung bài (tối đa 2000 ký tự mỗi bài). Không đọc được bài thì dùng mô tả RSS và ghi vào `warnings`.
+  * Cả bản tin phải đọc được trong một lần phát (4600 byte), nên độ dài mỗi tin tự giảm khi có nhiều tin, kể cả khi bạn chọn mức chi tiết hơn.
+
+## 🔤 Tên entity
+
+Entry đầu tiên tạo `sensor.vn_news_01`…`20`, `sensor.vn_news_podcast`, `sensor.vn_news_status`. Entry thêm sau dùng tên theo tiêu đề entry. Entity đã đăng ký từ trước được giữ nguyên.
+
+## 🚨 Thông báo lỗi
+
+Khi không tạo được bản tin, integration sẽ:
+
+  * Hiện thông báo trong Home Assistant (tự gỡ khi chạy lại được).
+  * Đẩy thông báo qua `notify_service` (mặc định `notify.notify`, đổi trong **Configure**, để trống để tắt), tối đa 1 lần mỗi ngày.
+  * Đặt sensor trạng thái (`..._status`) thành `error`, kèm thuộc tính `error`. Các trạng thái khác: `ok`, `no_new`, `quiet`. Thuộc tính `warnings` ghi lỗi một phần (một nguồn hỏng, phải dùng fallback model).
+
 ## 📱 Sử dụng trên Dashboard
 
 Để hiển thị danh sách tin tức kèm hình ảnh đẹp mắt, bạn có thể sử dụng thẻ **Grid** hoặc **Tile** card.

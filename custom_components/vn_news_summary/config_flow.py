@@ -15,6 +15,7 @@ from .const import (
     DEFAULT_SOURCES, DEFAULT_INTERVAL, DEFAULT_PROMPT, DEFAULT_MODEL,
     DEFAULT_MAX_ARTICLES, DEFAULT_INCLUDE_KEYWORDS, DEFAULT_EXCLUDE_KEYWORDS,
     DEFAULT_QUIET_START, DEFAULT_QUIET_END, DEFAULT_AI_TIMEOUT, DEFAULT_AI_RETRY, DEFAULT_FALLBACK_MODEL,
+    CONF_NOTIFY_SERVICE, DEFAULT_NOTIFY_SERVICE,
     LENGTH_OPTIONS, DEFAULT_LENGTH, DEFAULT_OPENAI_MODEL
 )
 
@@ -114,6 +115,8 @@ class VnNewsOptionsFlowHandler(config_entries.OptionsFlow):
 
     async def async_step_init(self, user_input=None):
         if user_input is not None:
+            # Ô bị xóa trống nghĩa là tắt thông báo điện thoại
+            user_input.setdefault(CONF_NOTIFY_SERVICE, "")
             return self.async_create_entry(title="", data=user_input)
 
         config = self.config_entry.data
@@ -172,6 +175,8 @@ class VnNewsOptionsFlowHandler(config_entries.OptionsFlow):
         cur_retry = options.get(CONF_AI_RETRY, config.get(CONF_AI_RETRY, DEFAULT_AI_RETRY)) or DEFAULT_AI_RETRY
         cur_fallback = options.get(CONF_FALLBACK_MODEL, config.get(CONF_FALLBACK_MODEL, DEFAULT_FALLBACK_MODEL)) or ""
 
+        cur_notify = options.get(CONF_NOTIFY_SERVICE, config.get(CONF_NOTIFY_SERVICE, DEFAULT_NOTIFY_SERVICE))
+
         # Fallback model selector - include empty option
         fallback_options = [""] + sorted(model_list)  # Empty string = no fallback
         fallback_selector = SelectSelector(
@@ -204,6 +209,8 @@ class VnNewsOptionsFlowHandler(config_entries.OptionsFlow):
             vol.Optional(CONF_AI_TIMEOUT, default=cur_timeout): int,
             vol.Optional(CONF_AI_RETRY, default=cur_retry): int,
             vol.Optional(CONF_FALLBACK_MODEL, default=cur_fallback): fallback_selector,
+            # suggested_value để người dùng xóa trống được (tắt thông báo điện thoại)
+            vol.Optional(CONF_NOTIFY_SERVICE, description={"suggested_value": cur_notify}): str,
         })
 
         return self.async_show_form(step_id="init", data_schema=schema)

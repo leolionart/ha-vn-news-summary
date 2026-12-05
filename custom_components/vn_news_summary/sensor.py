@@ -1,16 +1,23 @@
+import asyncio
+import copy
 import logging
-import requests
-import feedparser
 import re
-import json
-from datetime import timedelta, datetime
+from datetime import timedelta
 
+from homeassistant.components import persistent_notification
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.event import async_track_time_change
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     CoordinatorEntity,
 )
 from homeassistant.components.sensor import SensorEntity
+from homeassistant.util import dt as dt_util
 
+from .bulletin import (
+    build_bulletin, build_podcast, STATUS_OK, STATUS_NO_NEW, STATUS_ERROR, STATUS_QUIET,
+)
 from .const import (
     DOMAIN, CONF_API_KEY, CONF_AI_PROVIDER, CONF_SOURCES,
     CONF_UPDATE_INTERVAL, CONF_PROMPT, CONF_MODEL, CONF_SUMMARY_LENGTH, CONF_BASE_URL,
@@ -18,33 +25,41 @@ from .const import (
     CONF_QUIET_START, CONF_QUIET_END, CONF_AI_TIMEOUT, CONF_AI_RETRY, CONF_FALLBACK_MODEL,
     DEFAULT_MODEL, DEFAULT_LENGTH,
     DEFAULT_MAX_ARTICLES, DEFAULT_INCLUDE_KEYWORDS, DEFAULT_EXCLUDE_KEYWORDS,
-    DEFAULT_QUIET_START, DEFAULT_QUIET_END, DEFAULT_AI_TIMEOUT, DEFAULT_AI_RETRY, DEFAULT_FALLBACK_MODEL
+    DEFAULT_QUIET_START, DEFAULT_QUIET_END, DEFAULT_AI_TIMEOUT, DEFAULT_AI_RETRY, DEFAULT_FALLBACK_MODEL,
+    CONF_NOTIFY_SERVICE, DEFAULT_NOTIFY_SERVICE
 )
 
 _LOGGER = logging.getLogger(__name__)
 
-HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8'
-}
+def _uses_fixed_ids(hass, config_entry) -> bool:
+    """Chọn kiểu đặt ID mà không đổi entity đã đăng ký.
 
-# Cache để lưu dữ liệu cũ khi API lỗi hoặc trong quiet hours
-_LAST_GOOD_DATA = []
-
-def is_quiet_hours(quiet_start: str, quiet_end: str) -> bool:
-    """Kiểm tra xem hiện tại có nằm trong giờ im lặng không."""
-    try:
-        now = datetime.now().time()
-        start = datetime.strptime(quiet_start, "%H:%M").time()
-        end = datetime.strptime(quiet_end, "%H:%M").time()
-
-        # Xử lý trường hợp qua đêm (22:00 - 06:00)
-        if start > end:
-            return now >= start or now <= end
-        else:
-            return start <= now <= end
-    except:
+    Entry chính dùng ID cố định (sensor.vn_news_*); entry thêm sau, hoặc bản cài
+    đã đăng ký ID theo entry_id, tiếp tục dùng ID theo entry_id.
+    """
+    registry = er.async_get(hass)
+    if registry.async_get_entity_id("sensor", DOMAIN, f"{config_entry.entry_id}_podcast"):
         return False
+    fixed = registry.async_get_entity_id("sensor", DOMAIN, "vn_news_podcast_master")
+    if fixed:
+        return registry.async_get(fixed).config_entry_id == config_entry.entry_id
+    return hass.config_entries.async_entries(DOMAIN)[0].entry_id == config_entry.entry_id
+
+def _identity(entry_id, entry_title, fixed_ids, key, label):
+    """Trả về (unique_id, entity_id, tên) cho một sensor."""
+    if fixed_ids:
+        unique_id = {"podcast": "vn_news_podcast_master", "status": "vn_news_status"}.get(
+            key, f"vn_news_article_{key}")
+        slug, title = "vn_news", "VN News"
+    else:
+        unique_id = f"{entry_id}_{key}" if key in ("podcast", "status") else f"{entry_id}_article_{key}"
+        slug, title = entry_title.lower().replace(" ", "_")[:20], entry_title
+    if key in ("podcast", "status"):
+        entity_id = f"sensor.{slug}_{key}"
+    else:
+        entity_id = f"sensor.{slug}_{key:02d}" if fixed_ids else f"sensor.{slug}_news_{key:02d}"
+        label = f"News {key}" if not fixed_ids else str(key)
+    return unique_id, entity_id, f"{title} {label}"
 
 async def async_setup_entry(hass, config_entry, async_add_entities):
     config = config_entry.data.copy()
@@ -79,11 +94,82 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     ai_retry = config.get(CONF_AI_RETRY, DEFAULT_AI_RETRY)
     fallback_model = config.get(CONF_FALLBACK_MODEL, DEFAULT_FALLBACK_MODEL)
 
+    notify_service = (config.get(CONF_NOTIFY_SERVICE, DEFAULT_NOTIFY_SERVICE) or "").strip()
+    settings = {
+        "api_key": api_key,
+        "provider": provider,
+        "sources": sources,
+        "prompt": user_style,
+        "model": model_name,
+        "summary_length": summary_len,
+        "base_url": base_url,
+        "max_articles": max_articles,
+        "include_keywords": include_keywords,
+        "exclude_keywords": exclude_keywords,
+        "quiet_start": quiet_start,
+        "quiet_end": quiet_end,
+        "ai_timeout": ai_timeout,
+        "ai_retry": ai_retry,
+        "fallback_model": fallback_model,
+    }
+
+    # Lưu bản tin và các tin đã hiển thị để không mất khi khởi động lại
+    store = Store(hass, 1, f"{DOMAIN}.{config_entry.entry_id}")
+    state = await store.async_load() or {}
+    lock = asyncio.Lock()
+    notification_id = f"{DOMAIN}_{config_entry.entry_id}"
+
+    async def async_report(result):
+        """Báo lỗi lên HASS và điện thoại; tự gỡ thông báo khi đã chạy lại được."""
+        if result["status"] in (STATUS_OK, STATUS_NO_NEW):
+            persistent_notification.async_dismiss(hass, notification_id)
+            return
+        if result["status"] != STATUS_ERROR:
+            return
+
+        title = "Tóm tắt tin tức bị lỗi"
+        message = result["error"]
+        persistent_notification.async_create(hass, message, title=title, notification_id=notification_id)
+
+        # Chỉ đẩy lên điện thoại tối đa 1 lần mỗi ngày
+        today = dt_util.now().date().isoformat()
+        if not notify_service or state.get("notified_date") == today:
+            return
+        domain, _, service = notify_service.rpartition(".")
+        try:
+            await hass.services.async_call(
+                domain or "notify", service,
+                {"title": title, "message": message[:500]}, blocking=True,
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.error("Không gửi được thông báo qua %s: %s", notify_service, err)
+            return
+        state["notified_date"] = today
+        await store.async_save(state)
+
     async def async_update_data():
-        return await hass.async_add_executor_job(
-            fetch_and_process_json, api_key, provider, sources, user_style, model_name, summary_len, base_url,
-            max_articles, include_keywords, exclude_keywords, quiet_start, quiet_end, ai_timeout, ai_retry, fallback_model
-        )
+        async with lock:
+            now = dt_util.now()
+            try:
+                new_state, result = await hass.async_add_executor_job(
+                    build_bulletin, copy.deepcopy(state), settings, now
+                )
+            except Exception as err:  # noqa: BLE001 - lỗi ngoài dự kiến cũng phải báo
+                _LOGGER.exception("Lỗi không mong đợi khi tạo bản tin")
+                result = {
+                    "status": STATUS_ERROR, "items": [], "warnings": [],
+                    "error": f"Lỗi không mong đợi: {type(err).__name__}: {err}",
+                    "last_success": state.get("last_success"),
+                    "last_attempt": now.isoformat(timespec="seconds"),
+                }
+            else:
+                state.clear()
+                state.update(new_state)
+                await store.async_save(state)
+            if result["error"]:
+                _LOGGER.error(result["error"])
+            await async_report(result)
+            return result
 
     coordinator = DataUpdateCoordinator(
         hass,
@@ -93,46 +179,62 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         update_interval=timedelta(minutes=interval),
     )
 
-    await coordinator.async_config_entry_first_refresh()
+    # Hiện lại bản tin hôm nay (nếu có) ngay sau khi khởi động
+    if state.get("date") == dt_util.now().date().isoformat() and state.get("items"):
+        coordinator.data = {
+            "status": STATUS_OK, "items": state["items"], "error": None, "warnings": [],
+            "last_success": state.get("last_success"), "last_attempt": None,
+        }
 
-    # Lấy entry_id và title để tạo unique sensors cho mỗi config entry
+    hass.async_create_background_task(coordinator.async_refresh(), "vn_news_summary_initial_refresh")
+
+    # Cập nhật ngay khi hết giờ im lặng, không chờ đến chu kỳ kế tiếp
+    try:
+        end_hour, end_minute = (int(x) for x in quiet_end.split(":"))
+    except ValueError:
+        _LOGGER.warning("Giờ kết thúc im lặng không hợp lệ: %s", quiet_end)
+    else:
+        async def async_refresh_after_quiet(_now):
+            await coordinator.async_refresh()
+
+        config_entry.async_on_unload(async_track_time_change(
+            hass, async_refresh_after_quiet, hour=end_hour, minute=end_minute, second=5
+        ))
+
     entry_id = config_entry.entry_id
     entry_title = config_entry.title or "VN News"
+    fixed_ids = _uses_fixed_ids(hass, config_entry)
 
-    sensors = []
-    # Tạo 20 sensor con - mỗi sensor đại diện 1 bài báo
-    for i in range(20):
-        sensors.append(VnNewsChildSensor(coordinator, i, entry_id, entry_title))
+    def identity(key, label=""):
+        return _identity(entry_id, entry_title, fixed_ids, key, label)
 
-    # Tạo thêm 1 Sensor tổng hợp (Podcast)
-    sensors.append(VnNewsPodcastSensor(coordinator, entry_id, entry_title))
-    
-    async_add_entities(sensors, True)
+    # 20 sensor con (mỗi sensor 1 bài), 1 sensor Podcast và 1 sensor trạng thái
+    sensors = [VnNewsChildSensor(coordinator, i, identity(i + 1)) for i in range(20)]
+    sensors.append(VnNewsPodcastSensor(coordinator, identity("podcast", "Podcast Mode")))
+    sensors.append(VnNewsStatusSensor(coordinator, identity("status", "Status")))
+    async_add_entities(sensors, False)
+
+def _items(coordinator):
+    return (coordinator.data or {}).get("items", [])
 
 class VnNewsChildSensor(CoordinatorEntity, SensorEntity):
-    def __init__(self, coordinator, index, entry_id: str, entry_title: str):
+    def __init__(self, coordinator, index, identity):
         super().__init__(coordinator)
         self._index = index
-        self._entry_id = entry_id
-        # Unique ID phải bao gồm entry_id để tránh trùng khi có nhiều config entries
-        self._attr_unique_id = f"{entry_id}_article_{index + 1}"
-        # Tạo slug từ title để entity_id dễ đọc
-        slug = entry_title.lower().replace(" ", "_")[:20]
-        self.entity_id = f"sensor.{slug}_news_{index + 1:02d}"
-        self._attr_name = f"{entry_title} News {index + 1}"
+        self._attr_unique_id, self.entity_id, self._attr_name = identity
         self._attr_icon = "mdi:newspaper"
 
     @property
     def state(self):
-        data = self.coordinator.data
-        if isinstance(data, list) and len(data) > self._index:
+        data = _items(self.coordinator)
+        if len(data) > self._index:
             return data[self._index].get('summary', 'Lỗi')[:200] + "..."
         return "Trống"
 
     @property
     def extra_state_attributes(self):
-        data = self.coordinator.data
-        if isinstance(data, list) and len(data) > self._index:
+        data = _items(self.coordinator)
+        if len(data) > self._index:
             item = data[self._index]
             return {
                 "full_summary": item.get('summary', ''),
@@ -144,224 +246,67 @@ class VnNewsChildSensor(CoordinatorEntity, SensorEntity):
     @property
     def entity_picture(self):
         """Hiển thị ảnh thumbnail bài báo"""
-        data = self.coordinator.data
-        if isinstance(data, list) and len(data) > self._index:
+        data = _items(self.coordinator)
+        if len(data) > self._index:
             return data[self._index].get('image', None)
         return None
 
 class VnNewsPodcastSensor(CoordinatorEntity, SensorEntity):
     """Sensor đặc biệt chứa nội dung gộp để đọc 1 lần"""
-    def __init__(self, coordinator, entry_id: str, entry_title: str):
+    def __init__(self, coordinator, identity):
         super().__init__(coordinator)
-        self._entry_id = entry_id
-        # Unique ID phải bao gồm entry_id để tránh trùng
-        self._attr_unique_id = f"{entry_id}_podcast"
-        # Tạo slug từ title để entity_id dễ đọc
-        slug = entry_title.lower().replace(" ", "_")[:20]
-        self.entity_id = f"sensor.{slug}_podcast"
-        self._attr_name = f"{entry_title} Podcast"
+        self._attr_unique_id, self.entity_id, self._attr_name = identity
         self._attr_icon = "mdi:podcast"
 
     @property
     def state(self):
-        data = self.coordinator.data
-        if isinstance(data, list) and len(data) > 0:
+        data = _items(self.coordinator)
+        if data:
             return "Sẵn sàng phát"
+        if (self.coordinator.data or {}).get("status") == STATUS_ERROR:
+            return "Lỗi"
         return "Không có tin"
 
     @property
     def extra_state_attributes(self):
-        data = self.coordinator.data
-        if isinstance(data, list) and len(data) > 0:
-            # Gộp tất cả tóm tắt thành 1 văn bản dài
-            intro = "Chào bạn, đây là tổng hợp tin tức mới nhất. "
-            content = " ".join([f"Tin số {i+1}: {item.get('summary', '')}. " for i, item in enumerate(data)])
-            outro = "Đó là toàn bộ tin tức đáng chú ý. Chúc bạn một ngày tốt lành."
-            return {"podcast_content": intro + content + outro}
-        return {"podcast_content": "Chưa có dữ liệu tin tức."}
-
-def fetch_and_process_json(api_key, provider, sources, user_style, model_name, summary_len, base_url,
-                           max_articles, include_keywords, exclude_keywords, quiet_start, quiet_end,
-                           ai_timeout, ai_retry, fallback_model):
-    global _LAST_GOOD_DATA
-
-    if not sources:
-        return _LAST_GOOD_DATA if _LAST_GOOD_DATA else []
-
-    # Kiểm tra Quiet Hours - nếu trong giờ im lặng thì trả về cache
-    if is_quiet_hours(quiet_start, quiet_end):
-        _LOGGER.info("Đang trong giờ im lặng, sử dụng dữ liệu cache")
-        return _LAST_GOOD_DATA if _LAST_GOOD_DATA else []
-
-    # Parse keyword filters
-    exclude_list = [kw.strip().lower() for kw in exclude_keywords.split(',') if kw.strip()]
-    include_list = [kw.strip().lower() for kw in include_keywords.split(',') if kw.strip()]
-
-    length_instruction = "khoảng 150 từ"
-    if "Ngắn" in summary_len: length_instruction = "ngắn gọn, khoảng 80 từ"
-    elif "Chi tiết" in summary_len: length_instruction = "chi tiết, khoảng 300 từ"
-    elif "Phân tích" in summary_len: length_instruction = "phân tích sâu, khoảng 500 từ"
-
-    articles_to_send = []
-
-    # 1. TẢI RSS VÀ LỌC TIN (FILTER + IMAGE EXTRACT)
-    for url in sources:
-        if len(url) < 10: continue
-        try:
-            if "tuoitre.vn" in url and "rss.htm" in url: url = "https://tuoitre.vn/rss/tin-moi-nhat.rss"
-            resp = requests.get(url, headers=HEADERS, timeout=15)
-            feed = feedparser.parse(resp.content)
-
-            for entry in feed.entries:
-                t = entry.get('title', '').strip()
-                link = entry.get('link', '')
-                desc = entry.get('description', '')
-                t_lower = t.lower()
-
-                # A. Lọc từ khóa loại trừ (exclude)
-                if any(bad in t_lower for bad in exclude_list):
-                    continue  # Bỏ qua tin này
-
-                # B. Nếu có include_keywords, chỉ lấy tin chứa từ đó
-                if include_list and not any(inc in t_lower for inc in include_list):
-                    continue  # Bỏ qua nếu không chứa từ khóa ưu tiên
-
-                # C. Lấy ảnh từ description
-                img_url = None
-                img_match = re.search(r'src="([^"]+jpg|[^"]+png|[^"]+jpeg)"', desc)
-                if img_match:
-                    img_url = img_match.group(1)
-
-                # Giới hạn theo max_articles
-                if len(articles_to_send) < max_articles:
-                    articles_to_send.append({
-                        "original_title": t,
-                        "link": link,
-                        "image": img_url
-                    })
-        except: pass
-
-    if not articles_to_send:
-        return _LAST_GOOD_DATA if _LAST_GOOD_DATA else []
-
-    # Tạo list title để gửi AI
-    titles_text = "\n".join([f"{i+1}. {item['original_title']}" for i, item in enumerate(articles_to_send)])
-
-    # 2. PROMPT
-    json_prompt = (
-        f"Dưới đây là danh sách tiêu đề báo:\n{titles_text}\n\n"
-        f"Yêu cầu: Đóng vai biên tập viên, tóm tắt từng tin.\n"
-        f"- Phong cách: {user_style}.\n"
-        f"- Độ dài: {length_instruction}.\n"
-        f"QUAN TRỌNG: Trả về JSON Array đúng thứ tự đầu vào. "
-        f"Cấu trúc: [{{ \"summary\": \"Nội dung tóm tắt...\" }}, ...]"
-    )
-
-    response_text = ""
-    models_to_try = [model_name]
-    if fallback_model and fallback_model != model_name:
-        models_to_try.append(fallback_model)
-
-    for current_model in models_to_try:
-        for attempt in range(ai_retry + 1):
-            try:
-                if provider == "gemini":
-                    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={api_key}"
-                    resp = requests.post(
-                        url,
-                        json={"contents": [{"parts": [{"text": json_prompt}]}]},
-                        headers={'Content-Type': 'application/json'},
-                        timeout=ai_timeout
-                    )
-                    if resp.status_code == 200:
-                        response_text = resp.json()['candidates'][0]['content']['parts'][0]['text']
-                        break
-
-                elif provider == "groq":
-                    url = "https://api.groq.com/openai/v1/chat/completions"
-                    use_model = current_model
-                    if use_model == "llama3-8b-8192": use_model = "llama-3.1-8b-instant"
-                    resp = requests.post(
-                        url,
-                        json={
-                            "messages": [{"role": "user", "content": json_prompt}],
-                            "model": use_model,
-                            "response_format": {"type": "json_object"}
-                        },
-                        headers={"Authorization": f"Bearer {api_key}"},
-                        timeout=ai_timeout
-                    )
-                    if resp.status_code == 200:
-                        response_text = resp.json()['choices'][0]['message']['content']
-                        break
-
-                elif provider == "openai":
-                    url = base_url if base_url else "https://api.openai.com/v1/chat/completions"
-                    if "chat/completions" not in url:
-                        url = url.rstrip('/') + "/chat/completions"
-
-                    resp = requests.post(
-                        url,
-                        json={
-                            "messages": [{"role": "user", "content": json_prompt}],
-                            "model": current_model,
-                            "response_format": {"type": "json_object"}
-                        },
-                        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                        timeout=ai_timeout
-                    )
-                    if resp.status_code == 200:
-                        response_text = resp.json()['choices'][0]['message']['content']
-                        break
-                    else:
-                        _LOGGER.warning(f"OpenAI Error {resp.status_code}: {resp.text}")
-
-            except requests.exceptions.Timeout:
-                _LOGGER.warning(f"AI timeout (attempt {attempt + 1}/{ai_retry + 1}) với model {current_model}")
-            except Exception as e:
-                _LOGGER.warning(f"AI error (attempt {attempt + 1}/{ai_retry + 1}): {e}")
-
-        if response_text:
-            break  # Thành công, thoát khỏi vòng lặp model
-        elif current_model != models_to_try[-1]:
-            _LOGGER.info(f"Chuyển sang fallback model: {fallback_model}")
-
-    # Nếu không có response, trả về cache
-    if not response_text:
-        _LOGGER.error("Không thể lấy dữ liệu từ AI, sử dụng cache")
-        return _LAST_GOOD_DATA if _LAST_GOOD_DATA else []
-
-    # 3. GHÉP DỮ LIỆU AI VÀO DỮ LIỆU GỐC (ẢNH, LINK)
-    try:
-        ai_data = []
-        match = re.search(r'\[.*\]', response_text, re.DOTALL)
-        if match:
-            ai_data = json.loads(match.group(0))
+        data = _items(self.coordinator)
+        if data:
+            content, count = build_podcast(data)
+            return {
+                "podcast_content": content,
+                "news_count": count,
+                "total_available": len(data),
+            }
+        status = (self.coordinator.data or {}).get("status")
+        if status == STATUS_ERROR:
+            message = "Hôm nay chưa tạo được bản tin do lỗi. Bạn hãy xem thông báo trên Home Assistant."
+        elif status in (STATUS_NO_NEW, STATUS_QUIET):
+            message = "Hiện chưa có tin mới."
         else:
-            match_obj = re.search(r'\{.*\}', response_text, re.DOTALL)
-            if match_obj:
-                json_obj = json.loads(match_obj.group(0))
-                for key in json_obj:
-                    if isinstance(json_obj[key], list): ai_data = json_obj[key]; break
+            message = "Chưa có dữ liệu tin tức."
+        return {"podcast_content": message, "news_count": 0, "total_available": 0}
 
-        # Merge kết quả
-        final_result = []
-        for i, article in enumerate(articles_to_send):
-            summary = "Không có tóm tắt"
-            if i < len(ai_data):
-                summary = ai_data[i].get('summary', '')
+class VnNewsStatusSensor(CoordinatorEntity, SensorEntity):
+    """Trạng thái lần cập nhật gần nhất: ok, no_new, quiet hoặc error."""
+    def __init__(self, coordinator, identity):
+        super().__init__(coordinator)
+        self._attr_unique_id, self.entity_id, self._attr_name = identity
 
-            final_result.append({
-                "title": article['original_title'],
-                "link": article['link'],
-                "image": article['image'],
-                "summary": summary
-            })
+    @property
+    def state(self):
+        return (self.coordinator.data or {}).get("status")
 
-        # Lưu cache
-        _LAST_GOOD_DATA = final_result
-        return final_result
+    @property
+    def icon(self):
+        return "mdi:alert-circle" if self.state == STATUS_ERROR else "mdi:check-circle-outline"
 
-    except Exception as e:
-        _LOGGER.error(f"Lỗi parse AI JSON: {e}")
-        return _LAST_GOOD_DATA if _LAST_GOOD_DATA else []
+    @property
+    def extra_state_attributes(self):
+        data = self.coordinator.data or {}
+        return {
+            "error": data.get("error"),
+            "warnings": data.get("warnings", []),
+            "news_count": len(data.get("items", [])),
+            "last_success": data.get("last_success"),
+            "last_attempt": data.get("last_attempt"),
+        }

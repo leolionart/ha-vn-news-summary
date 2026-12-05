@@ -15,6 +15,7 @@ CONF_QUIET_END = "quiet_end"
 CONF_AI_TIMEOUT = "ai_timeout"
 CONF_AI_RETRY = "ai_retry"
 CONF_FALLBACK_MODEL = "fallback_model"
+CONF_NOTIFY_SERVICE = "notify_service"
 
 DEFAULT_SOURCES = "https://vnexpress.net/rss/tin-moi-nhat.rss"
 DEFAULT_INTERVAL = 60
@@ -29,6 +30,7 @@ DEFAULT_QUIET_END = "06:00"
 DEFAULT_AI_TIMEOUT = 60
 DEFAULT_AI_RETRY = 2
 DEFAULT_FALLBACK_MODEL = ""
+DEFAULT_NOTIFY_SERVICE = "notify.notify"  # Để trống để không đẩy lên điện thoại
 
 # Các tùy chọn độ dài
 LENGTH_OPTIONS = [
