@@ -57,7 +57,7 @@ def ai_ok(*_, json=None, **__):
     return Response(payload={"choices": [{"message": {"content": content}}]})
 
 
-def run(state, now, feed, ai=ai_ok, pages=None, **override):
+def run(state, now, feed, ai=ai_ok, pages=None, force=False, **override):
     def get(url, **_):
         if url in CONFIG["sources"]:
             return feed
@@ -65,7 +65,7 @@ def run(state, now, feed, ai=ai_ok, pages=None, **override):
 
     with patch.object(bulletin.requests, "get", side_effect=get), \
          patch.object(bulletin.requests, "post", side_effect=ai) as post:
-        new_state, result = bulletin.build_bulletin(state, {**CONFIG, **override}, now)
+        new_state, result = bulletin.build_bulletin(state, {**CONFIG, **override}, now, force)
     json.dumps(new_state)  # state phải lưu được bằng Store
     return new_state, result, post
 
@@ -198,6 +198,36 @@ class BulletinTest(unittest.TestCase):
             {**CONFIG, "summary_length": "Phân tích sâu"}, [{"title": "x"}] * 10)
         words = int(prompt.split("tối đa ")[1].split()[0])
         self.assertTrue(25 <= words <= 80, words)
+
+
+class ForceTest(unittest.TestCase):
+    def test_force_ignores_lock_and_quiet_hours_and_keeps_items_on_error(self):
+        feed = rss(("Tin A", "a", DAY1))
+        state, _, _ = run({}, DAY1, feed)
+        quiet = DAY1.replace(hour=3)
+        calls = []
+
+        def ai(*args, **kwargs):
+            calls.append(1)
+            return ai_ok(*args, **kwargs)
+
+        run(state, DAY1, feed, ai=ai)
+        self.assertEqual(calls, [])
+        state, result, _ = run(state, quiet, feed, ai=ai, force=True)
+        self.assertEqual((len(calls), result["status"], result["model"]), (1, "ok", "m1"))
+
+        def down(*_, **__):
+            return Response(status=503, text="down")
+
+        _, result, _ = run(state, DAY1, feed, ai=down, force=True)
+        self.assertEqual((result["status"], len(result["items"])), ("error", 1))
+        self.assertIn("503", result["error"])
+
+    def test_force_resummarizes_old_news_when_nothing_is_new(self):
+        feed = rss(("Tin A", "a", DAY1))
+        state, _, _ = run({}, DAY1, feed)
+        _, result, _ = run(state, DAY1 + timedelta(days=1), feed, force=True)
+        self.assertEqual((result["status"], len(result["items"])), ("ok", 1))
 
 
 if __name__ == "__main__":

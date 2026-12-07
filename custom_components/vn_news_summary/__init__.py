@@ -1,6 +1,7 @@
 import logging
 import voluptuous as vol
-from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.typing import ConfigType
 from .const import DOMAIN
@@ -15,6 +16,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Forward setup tới sensor
     await hass.config_entries.async_forward_entry_setups(entry, ["sensor"])
+    # Nút bấm dùng hàm do sensor tạo ra nên phải setup sau
+    await hass.config_entries.async_forward_entry_setups(entry, ["button"])
 
     # Đăng ký listener để reload khi thay đổi cấu hình (Options Flow)
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
@@ -42,10 +45,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
 
     hass.services.async_register(DOMAIN, "read_news", handle_read_news)
+
+    async def handle_summarize_now(call: ServiceCall):
+        runners = list(hass.data.get(DOMAIN, {}).values())
+        if not runners:
+            raise HomeAssistantError("Chưa có cấu hình VN News nào đang chạy.")
+        return {"results": [await run() for run in runners]}
+
+    hass.services.async_register(
+        DOMAIN, "summarize_now", handle_summarize_now,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
     return True
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    return await hass.config_entries.async_unload_platforms(entry, ["sensor"])
+    unloaded = await hass.config_entries.async_unload_platforms(entry, ["sensor", "button"])
+    if unloaded:
+        hass.data[DOMAIN].pop(entry.entry_id, None)
+    return unloaded
 
 async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     await hass.config_entries.async_reload(entry.entry_id)

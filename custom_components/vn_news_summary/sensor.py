@@ -2,6 +2,7 @@ import asyncio
 import copy
 import logging
 import re
+import time
 from datetime import timedelta
 
 from homeassistant.components import persistent_notification
@@ -147,12 +148,12 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         state["notified_date"] = today
         await store.async_save(state)
 
-    async def async_update_data():
+    async def async_update_data(force=False):
         async with lock:
             now = dt_util.now()
             try:
                 new_state, result = await hass.async_add_executor_job(
-                    build_bulletin, copy.deepcopy(state), settings, now
+                    build_bulletin, copy.deepcopy(state), settings, now, force
                 )
             except Exception as err:  # noqa: BLE001 - lỗi ngoài dự kiến cũng phải báo
                 _LOGGER.exception("Lỗi không mong đợi khi tạo bản tin")
@@ -168,7 +169,9 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
                 await store.async_save(state)
             if result["error"]:
                 _LOGGER.error(result["error"])
-            await async_report(result)
+            # Chạy tay thì đã có thông báo riêng, không đẩy lên điện thoại
+            if not force:
+                await async_report(result)
             return result
 
     coordinator = DataUpdateCoordinator(
@@ -178,6 +181,42 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
         update_method=async_update_data,
         update_interval=timedelta(minutes=interval),
     )
+
+    async def async_summarize_now():
+        """Tóm tắt ngay theo yêu cầu và báo AI có hoạt động hay không."""
+        manual_id = f"{notification_id}_manual"
+        persistent_notification.async_create(
+            hass, "Đang tải tin và gọi AI, vui lòng chờ…",
+            title="Tóm tắt tin ngay", notification_id=manual_id)
+        started = time.monotonic()
+        result = await async_update_data(force=True)
+        seconds = round(time.monotonic() - started, 1)
+        coordinator.async_set_updated_data(result)
+
+        if result["status"] == STATUS_ERROR:
+            title, message = "Tóm tắt tin: LỖI", result["error"]
+        elif result["status"] == STATUS_NO_NEW:
+            title = "Tóm tắt tin: chưa gọi AI"
+            message = "Nguồn tin không có bài nào trong 48 giờ qua phù hợp bộ lọc."
+        else:
+            persistent_notification.async_dismiss(hass, notification_id)
+            title = "Tóm tắt tin: AI hoạt động"
+            message = (f"Model {result['model']} đã tóm tắt {len(result['items'])} tin "
+                       f"trong {seconds} giây.")
+            if result["ai_failures"]:
+                message += "\n\nModel chính bị lỗi: " + " | ".join(result["ai_failures"])
+        persistent_notification.async_create(
+            hass, message, title=title, notification_id=manual_id)
+        return {
+            "status": result["status"],
+            "model": result.get("model"),
+            "news_count": len(result["items"]),
+            "seconds": seconds,
+            "error": result["error"],
+            "ai_failures": result.get("ai_failures", []),
+        }
+
+    hass.data[DOMAIN][config_entry.entry_id] = async_summarize_now
 
     # Hiện lại bản tin hôm nay (nếu có) ngay sau khi khởi động
     if state.get("date") == dt_util.now().date().isoformat() and state.get("items"):

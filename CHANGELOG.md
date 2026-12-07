@@ -1,5 +1,10 @@
 # Changelog
 
+## [2.8.0] - 2026-12-08
+
+### Added
+- Nút **Tóm tắt ngay** và service `vn_news_summary.summarize_now`: gọi AI ngay (bỏ qua giờ im lặng và bản tin đã chốt) để kiểm tra kết nối, báo model đã dùng, thời gian và lỗi.
+
 ## [2.7.0] - 2026-12-06
 
 ### Added

@@ -16,3 +16,7 @@ read_news:
       default: tts.google_translate_say
       selector:
         text:
+
+summarize_now:
+  name: Tóm tắt tin ngay
+  description: Gọi AI tóm tắt ngay, bỏ qua giờ im lặng và bản tin đã chốt. Dùng để kiểm tra kết nối AI.

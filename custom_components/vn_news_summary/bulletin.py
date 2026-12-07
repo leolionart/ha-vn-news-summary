@@ -350,7 +350,7 @@ def _call_ai(config: dict, model: str, prompt: str) -> str:
 
 
 def summarize(config: dict, articles: list):
-    """Trả về (danh sách tóm tắt hoặc None, mô tả lỗi cuối cùng của từng model)."""
+    """Trả về (tóm tắt hoặc None, lỗi cuối cùng của từng model, model đã trả lời)."""
     prompt = _build_prompt(config, articles)
     models = [config["model"]]
     if config["fallback_model"] and config["fallback_model"] != config["model"]:
@@ -361,7 +361,7 @@ def summarize(config: dict, articles: list):
         last_error = ""
         for attempt in range(config["ai_retry"] + 1):
             try:
-                return _parse_summaries(_call_ai(config, model, prompt), len(articles)), failures
+                return _parse_summaries(_call_ai(config, model, prompt), len(articles)), failures, model
             except requests.exceptions.Timeout:
                 last_error = f"quá thời gian chờ {config['ai_timeout']} giây"
             except Exception as err:  # noqa: BLE001
@@ -370,13 +370,15 @@ def summarize(config: dict, articles: list):
                 last_error = last_error.replace(config["api_key"], "***")
             _LOGGER.warning("AI lỗi (lần %s, model %s): %s", attempt + 1, model, last_error)
         failures.append(f"Model {model}: {last_error[:250]}")
-    return None, failures
+    return None, failures, None
 
 
-def build_bulletin(state: dict, config: dict, now: datetime):
+def build_bulletin(state: dict, config: dict, now: datetime, force: bool = False):
     """Cập nhật bản tin. Trả về (state mới để lưu, kết quả để hiển thị).
 
     `now` phải là giờ địa phương có múi giờ.
+    `force` (người dùng bấm tóm tắt ngay): bỏ qua giờ im lặng và bản tin đã chốt,
+    làm lại bản tin hôm nay. AI lỗi thì bản tin đang có vẫn được giữ.
     """
     today = now.date().isoformat()
     cutoff = (date.fromisoformat(today) - timedelta(days=SEEN_KEEP_DAYS)).isoformat()
@@ -385,8 +387,9 @@ def build_bulletin(state: dict, config: dict, now: datetime):
     items = state.get("items", []) if state.get("date") == today else []
     state = {**state, "date": today, "seen": seen, "items": items}
 
-    def result(status, error=None, warnings=None):
+    def result(status, error=None, warnings=None, **extra):
         return state, {
+            **extra,
             "status": status,
             "items": state["items"],
             "error": error,
@@ -395,14 +398,19 @@ def build_bulletin(state: dict, config: dict, now: datetime):
             "last_attempt": now.isoformat(timespec="seconds"),
         }
 
-    if is_quiet_hours(config["quiet_start"], config["quiet_end"], now):
+    if not force and is_quiet_hours(config["quiet_start"], config["quiet_end"], now):
         return result(STATUS_QUIET)
-    if items:  # Hôm nay đã chốt bản tin
+    if not force and items:  # Hôm nay đã chốt bản tin
         return result(STATUS_OK)
     if not config["sources"]:
         return result(STATUS_ERROR, "Chưa cấu hình nguồn RSS nào.")
 
-    articles, source_errors, loaded = collect_candidates(config, seen, now)
+    # Khi làm lại, tin của chính bản tin hôm nay vẫn được chọn
+    skip = {k: d for k, d in seen.items() if d != today} if force else seen
+    articles, source_errors, loaded = collect_candidates(config, skip, now)
+    if force and loaded and not articles:
+        # Không còn tin mới: tóm tắt lại tin cũ để vẫn kiểm tra được AI
+        articles, source_errors, loaded = collect_candidates(config, {}, now)
     if not loaded:
         return result(STATUS_ERROR, "Không tải được nguồn tin nào. " + " | ".join(source_errors))
     if not articles:
@@ -415,7 +423,7 @@ def build_bulletin(state: dict, config: dict, now: datetime):
         if warning:
             content_warnings.append(warning)
 
-    summaries, failures = summarize(config, articles)
+    summaries, failures, model = summarize(config, articles)
     if summaries is None:
         return result(STATUS_ERROR, "AI không tóm tắt được. " + " | ".join(failures),
                       source_errors + content_warnings)
@@ -433,4 +441,5 @@ def build_bulletin(state: dict, config: dict, now: datetime):
         for key in article_keys(item["title"], item["link"]):
             seen[key] = today
     state["last_success"] = now.isoformat(timespec="seconds")
-    return result(STATUS_OK, warnings=source_errors + content_warnings + failures)
+    return result(STATUS_OK, warnings=source_errors + content_warnings + failures,
+                  model=model, ai_failures=failures)

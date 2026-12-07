@@ -82,6 +82,15 @@ Khi không tạo được bản tin, integration sẽ:
   * Đẩy thông báo qua `notify_service` (mặc định `notify.notify`, đổi trong **Configure**, để trống để tắt), tối đa 1 lần mỗi ngày.
   * Đặt sensor trạng thái (`..._status`) thành `error`, kèm thuộc tính `error`. Các trạng thái khác: `ok`, `no_new`, `quiet`. Thuộc tính `warnings` ghi lỗi một phần (một nguồn hỏng, phải dùng fallback model).
 
+## 🧪 Tóm tắt ngay (kiểm tra kết nối AI)
+
+Bình thường mỗi ngày chỉ gọi AI cho đến khi chốt được bản tin. Muốn gọi ngay:
+
+- Bấm nút **Tóm tắt ngay** (entity `button` của integration), hoặc
+- Gọi service `vn_news_summary.summarize_now` trong *Developer Tools → Actions* để xem kết quả trả về.
+
+Lệnh này bỏ qua giờ im lặng và làm lại bản tin hôm nay. Thông báo trên Home Assistant cho biết model nào đã trả lời, mất bao lâu, hoặc lỗi gì. Nếu AI lỗi, bản tin đang có vẫn được giữ.
+
 ## 📱 Sử dụng trên Dashboard
 
 Để hiển thị danh sách tin tức kèm hình ảnh đẹp mắt, bạn có thể sử dụng thẻ **Grid** hoặc **Tile** card.
